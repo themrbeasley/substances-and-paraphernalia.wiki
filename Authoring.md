@@ -10,23 +10,29 @@ flags["substances-and-paraphernalia"] = {
   category: "stimulant" | "mindAltering" | "performanceEnhancing",
   setting: "fantasy" | "sciFi" | "modern",
   addiction: {
-    save: { ability: "con", dc: 13 },
-    withdrawalMod: 3,
-    addictionEffectId: "<ae._id>"             // points to the addiction AE template
+    enabled: true,
+    save: { ability: "con", dc: 13 },         // rolled after each use, unless the character is already addicted
+    addictionEffectIds: ["<ae._id>"]          // addiction AE templates on this item
   },
-  withdrawalEffectId: "<ae._id>",             // optional; defaults to v0.3 template
+  withdrawal: {
+    enabled: true,
+    dc: 15,                                   // Constitution Withdrawal Save
+    abstain: { ability: "wis", dc: 11 },      // Abstain Check at each Long Rest
+    duration: { value: 3, unit: "days" },     // minutes | hours | days | weeks | months
+    effectIds: ["<ae._id>"]                   // withdrawal AE templates on this item
+  },
   overdose: {                                 // optional
     enabled: true,
     chancePercent: 5,
-    description: "<chat-card body>"
+    description: "<description shown on the overdose effect>"
   },
-  schemaVersion: 3
+  schemaVersion: 7
 };
 ```
 
-`system.type.value` must be `"poison"` and `system.type.subtype` must be one of `contact`, `ingested`, `inhaled`, `injury` — that's the administration channel the gate and bypass logic key on. (The legacy per-substance `requiredSubtypes` callout was removed in v0.5; gating now keys on this admin type matched against a paraphernalia-side `appliesTo` admin list.)
+`system.type.value` must be `"poison"` and `system.type.subtype` must be one of `contact`, `ingested`, `inhaled`, `injury`; that's the administration channel the gate and bypass logic key on. (The legacy per-substance `requiredSubtypes` callout was removed in v0.5; gating now keys on this admin type matched against a paraphernalia-side `appliesTo` admin list.)
 
-`system.uses` should be `{ max: "1", autoDestroy: true }`; the activity should have a Consumption target of type *Item Uses* with value 1 so dnd5e auto-destroys the consumable on use.
+`system.uses` should be `{ max: "1", autoDestroy: true }`; the activity should have a Consumption target of type *Item Uses* with value 1, so each use spends one dose from the quantity. When the last dose goes, the module keeps the substance at 0 instead of letting dnd5e delete it, so the Long Rest can still list it. Don't add Altered effects to the activity's effect list: the module applies them itself, scaled by tolerance, and blocks the copy Midi-QoL or the chat card would add, so listing them only leaves a dead apply button.
 
 ## Paraphernalia flag block
 
@@ -59,7 +65,7 @@ and the shipped content are conventions, not rules.
 > The shipped compendium content is being rewritten in v0.9 (Item 12 of
 > the roadmap) to apply this convention consistently across every
 > mind-altering substance. Until then, some existing content still uses
-> Constitution saves for mind-altering substances — that's the legacy
+> Constitution saves for mind-altering substances; that's the legacy
 > baseline, not the design intent.
 
 ## Active Effect name contracts
@@ -71,7 +77,7 @@ The module prefers the `flags.substances-and-paraphernalia.aeRole` flag (see *AE
 | Addiction | `addict` | Pointed-to by `addiction.addictionEffectId`. |
 | Benefit (altered) | (no contract) | Convention: `Altered by {Substance}`. |
 | Withdrawal | `withdraw` | Pointed-to by `withdrawalEffectId`. Validator warns if it imposes disadvantage on attacks/checks (duplicates *poisoned*). |
-| Tolerance | `tolerance` | Template lives on the substance with the `tolerance` modifier flag block. |
+| Tolerance | `tolerance` | Optional marker template on the substance (`tolerance.effectIds`); the module keeps its `count` flag current. Tolerance itself is a count on the actor (see Mechanics). |
 | Overdose marker | `overdose` | Applied when the d100 roll hits. |
 | Bypass (paraphernalia) | (no contract) | Lives on the paraphernalia as a `transfer: true` AE with the `bypass` modifier flag block. |
 
@@ -83,9 +89,9 @@ Every module-created Active Effect carries a flag at
 | `aeRole`     | Used for                                         |
 |--------------|--------------------------------------------------|
 | `addiction`  | The persistent addiction AE on an addicted actor |
-| `withdrawal` | The withdrawal AE applied when an addiction expires |
+| `withdrawal` | The withdrawal AE, applied on a failed Constitution Withdrawal Save at a Long Rest; when it ends, so does the addiction |
 | `altered`    | The benefit AE applied during the substance's altered state |
-| `tolerance`  | Per-substance tolerance stacks                   |
+| `tolerance`  | Optional tolerance marker; the count lives on the actor |
 | `overdose`   | Overdose marker AE                               |
 | `bypass`     | Paraphernalia bypass AE                          |
 
@@ -93,14 +99,14 @@ Every module-created Active Effect carries a flag at
 role from a flag is locale-independent. Substring matching against the AE
 name (`addict`, `withdraw`, `altered`, `tolerance`, `overdose`, `bypass`)
 remains as a **warn-logged fallback** so hand-authored AEs continue to
-work — the console warns each time the fallback fires so a GM can add
+work; the console warns each time the fallback fires so a GM can add
 the flag manually when authoring conventions are uncertain.
 
 **For homebrew authors:** when you create an AE outside the module's
 templates (e.g. directly in the AE editor), add the `aeRole` flag. The
 Remove-X macros and the modifier pipeline both prefer the flag.
 
-## Modifier flag block (on bypass / tolerance AEs)
+## Modifier flag block (on bypass AEs)
 
 ```js
 // Bypass (paraphernalia, transfer:true)
@@ -111,47 +117,45 @@ flags["substances-and-paraphernalia"].modifier = {
   appliesTo: ["inhaled"],                     // administration ids the bypass covers
   usesPerDay: "@prof"                         // optional; rides on system.uses
 };
-
-// Tolerance (substance, template AE — module clones onto actor on save pass)
-flags["substances-and-paraphernalia"].modifier = {
-  kind: "tolerance",
-  substanceId: "<itemId>",
-  attenuateAltered: { durationFactor: 0.1, modifierFactor: 0.1, dropAdvantage: false },
-  addictionDcBump: 1,
-  withdrawalAmplify: { durationFactor: 0.1, modifierFactor: 0.1, addDisadvantage: false }
-};
 ```
+
+Tolerance does not use a modifier block: it is a count on the actor, tuned per substance by `tolerance.decay` and optionally `tolerance.attenuationCurve` (see Mechanics).
 
 ## Tuning Withdrawal Duration
 
-The Withdrawal Mod field controls how long an addicted character suffers
-withdrawal after the addiction AE expires. The engine computes rests-remaining
-as `max(withdrawalMod − ConMod, ⌈withdrawalMod/2⌉)`, clamped to a minimum of 1
-long rest. The `⌈Y/2⌉` term is a floor clamp — a high-Con character can never
-wave off withdrawal entirely.
+Withdrawal duration is authored directly as a **value + unit** pair on the
+Details tab. The Withdrawal Duration field (number) and unit selector
+(`minutes | hours | days | weeks | months`) together compose the lifetime of
+the Withdrawal AE that lands at long rest if the addicted actor fails their
+Abstain → Withdrawal Save chain. The helper `durationToSeconds(value, unit)`
+in `scripts/data/withdrawal-duration.js` is the canonical converter (months
+are 30-day months, approximate by design). The seconds value rides on the
+applied AE's V14 duration (`value` + `units: "seconds"`); Foundry core
+expires it when world time passes.
 
-The Details-tab preview span beneath the Withdrawal Mod input shows the
-**Con +0 projection**: how many rests withdrawal will last for an actor with
-no Con modifier. Use it as the "average actor" baseline; specific characters
-with positive Con shorten the count and negative-Con characters extend it.
+Because game time owns expiry, withdrawal no longer ticks down per long rest
+and no longer scales against Constitution: every addict on a given substance
+suffers the same authored duration window. The actor's Con modifier still
+gates onset via the Withdrawal Save DC. Withdrawal ends when its time runs
+out, when a GM or the Remove Withdrawal macro removes it (both end the
+addiction too), or when the character takes a dose during it (a relapse, which
+keeps the addiction).
 
-| `withdrawalMod` | Con +0 | Con +3 | Con +5 |
-|---|---|---|---|
-| 2 | 2 rests | 1 rest  | 1 rest  |
-| 3 | 3 rests | 2 rests | 2 rests |
-| 4 | 4 rests | 2 rests | 2 rests |
-| 5 | 5 rests | 3 rests | 3 rests |
-| 6 | 6 rests | 3 rests | 3 rests |
+**Picking a value:** choose a unit that matches the narrative weight of the
+substance and the table's expected pacing.
 
-**Picking a value:** treat `withdrawalMod` as "how many rests does a Con +0
-victim spend in withdrawal." For a casual recreational substance, 2 is
-plenty; for a setpiece narcotic that should leave a mark even on a tough
-character, 5–6 (Con +5 still owes 3 rests). Values above 8 stop scaling
-meaningfully against Con and start looking arbitrary.
+| Substance feel | Suggested duration |
+|---|---|
+| Casual recreational | 1–6 hours |
+| Hard street drug | 1–3 days |
+| Magical or alien narcotic | 1–2 weeks |
+| Setpiece, plot-relevant addiction | 1–3 months |
 
-The preview reuses the engine's `computeRestsRemaining` helper, so the number
-shown in the editor is the same number the long-rest tick will count down at
-the table.
+Avoid mixing minutes with months on the same campaign: pick a unit family
+that fits the table's clock so players can plan around it. If a substance
+should leave a permanent mark, prefer authoring an additional non-expiring
+"former addict" AE separately rather than inflating the withdrawal window
+past the campaign's natural arc.
 
 ## Language Conventions
 
@@ -174,7 +178,7 @@ flip to errors.
 
 The validator only flags damage types and condition names as drift in **prose
 context** (lang/en.json strings, .hbs templates). It does not flag them in
-data fields — e.g. `"subtype": "poisoned"` is a dnd5e keyword, not the
+data fields. For example, `"subtype": "poisoned"` is a dnd5e keyword, not the
 condition name, and is left alone.
 
 The full rule set lives in `tools/validate-content-language.mjs`. Authors who
@@ -191,4 +195,4 @@ Open any substance item; the dnd5e Details tab now shows:
 - **Withdrawal AE picker** + content-guidance hint (don't duplicate poisoned; escalate instead).
 - **Overdose fieldset**: enabled toggle, chance percent (1-100), description.
 
-For paraphernalia items, the Details tab shows the **Subtype** select (built-ins + custom). Bypass authoring lives on the Active Effects tab — add a `transfer: true` AE and write the modifier flag block.
+For paraphernalia items, the Details tab shows the **Subtype** select (built-ins + custom). Bypass authoring lives on the Active Effects tab: add a `transfer: true` AE and write the modifier flag block.
